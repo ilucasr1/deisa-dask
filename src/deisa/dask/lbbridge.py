@@ -118,17 +118,18 @@ class LBBridge(Bridge):
 
             avail_workers_dict = dict()
             extra_workers = []
-            # Requirement : 4 times the number of bytes to send
+            # Requirement : <safety_net> times the number of bytes to send
             required_nbytes = safety_net * to_send
 
-            #print(f"[WorkerFilter-{rank}] Required nbytes for array {array_name} {required_nbytes}.",   flush=True)
+            print(f"[WorkerFilter-{rank}] Required nbytes for array {array_name} {required_nbytes}.",   flush=True)
             #print(f"[WorkerFilter-{rank}] Size {size}.", flush=True)
+            print(f"[WorkerFilter-{rank}] Existing workers {workers}.", flush=True)
 
             for addr, info in workers.items():
                 #print(f"[WorkerFilter-{rank}] Worker {addr} has {int(info['memory_limit'] - info['metrics']['memory'])} available bytes", flush=True)
 
                 avail_chunks = int(info['memory_limit'] - info['metrics']['memory']) // required_nbytes
-                #print(f"[WorkerFilter-{rank}] Worker {addr} has {avail_chunks} available chunks", flush=True)
+                print(f"[WorkerFilter-{rank}] Worker {addr} has {avail_chunks} available chunks", flush=True)
 
                 avail_workers_dict[addr] = size if (avail_chunks > size) else avail_chunks 
                 if info["resources"].get("manual", 0):
@@ -174,7 +175,7 @@ class LBBridge(Bridge):
             print(f"[bridge_send-{rank}] Sending {array_name} to worker: {res}.", flush=True)
             return [res]
 
-        self.send(array_name, chunk, timestep, update_workers=True, filter_workers=filter_workers, *args, **kwargs)
+        self.send(array_name, chunk, timestep, update_workers=False, filter_workers=filter_workers, *args, **kwargs)
 
         if 'multiple_sends' in kwargs and kwargs['multiple_sends']:
             return
@@ -191,7 +192,7 @@ class LBBridge(Bridge):
                                 self.scheduler_address,
                                 name=f"bridge_worker_{self.id}",
                                 local_directory="/tmp",
-                                memory_limit="10GiB",
+                                memory_limit="0.5GiB",
                                 memory_target_fraction=False,
                                 memory_spill_fraction=False,
                                 resources={"manual":1}
