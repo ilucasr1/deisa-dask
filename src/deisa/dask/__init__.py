@@ -10,6 +10,7 @@ except PackageNotFoundError:
     from .__version__ import __version__  # fallback
 
 from .bridge import Bridge
+from .lbbridge import LBBridge
 from .deisa import Deisa
 from .mergeable_pca import (
     MergeablePCA,
@@ -23,6 +24,7 @@ from .utils import get_connection_info
 
 __all__ = [
     "Bridge",
+    "LBBridge",
     "Deisa",
     "MergeablePCA",
     "PCASummary",

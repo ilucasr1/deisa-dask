@@ -27,6 +27,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 # =============================================================================
 import asyncio
+import threading
 import logging
 import sys
 import time
@@ -37,12 +38,13 @@ from typing import Any, Deque, Dict, Final, List, Mapping, Optional, Union
 
 import numpy as np
 from deisa.core import IBridge, ICommunicator, validate_arrays_metadata
-from distributed import Client, Event, Queue
+from distributed import Client, Event, Queue, Worker
 from distributed.protocol import to_serialize
 from distributed.sizeof import safe_sizeof as sizeof
 from distributed.utils_comm import scatter_to_workers
 from distributed.worker import _global_workers
 from distributed.worker_state_machine import RemoveReplicasEvent
+from distributed.compatibility import PeriodicCallback
 
 from deisa.dask.branch import BranchSpec
 from deisa.dask.constants import CLIENT_KEY, FEEDBACK_QUEUE_PREFIX, KEY_PREFIX, WAIT_FOR_EXECUTE_CB_EVENT
@@ -100,10 +102,16 @@ class Bridge(IBridge):
         self._feedback_queues = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
         self._has_close_been_called = False
         self.workers = None
+        self.scheduler_address = None
         self.handshake = None
         self.client: Optional[Client] = None
         self._array_comms: Dict[str, Any] = {}  # array_name -> sub-comm (from comm.Split)
         self._handshake_metadata = None
+        self._worker_thread = None
+        self._loop = None
+        self.round_robin_incr = 0
+        self.injected_worker = None
+        self.load_balance = kwargs.get("load_balance", False)
 
         # array_name -> branches for local execution (None = "not fetched yet")
         self._task_branches: Dict[str, Optional[List[BranchSpec]]] = {}
@@ -117,13 +125,19 @@ class Bridge(IBridge):
                 timeout=kwargs.get("timeout", 10), name=f"bridge-{self.comm.Get_rank()}", set_as_default=False
             )
             assert self.client, "client cannot be None for Bridge id 0."
+            # initialize the load balancing monitor
+            self.client.run_on_scheduler(Bridge._init_monitor)
             # get all workers from scheduler
             self.workers = self.client.scheduler_info(n_workers=-1)["workers"]
+            # get the scheduler's address
+            self.scheduler_address = self.client.scheduler.address
 
         # retrieve workers from rank 0 and bcast
         logger.debug(f"[{self.id}] Bridge __init__(): pre-bcast")
         self.workers = self.comm.bcast(self.workers, root=0)
-        logger.debug(f"[{self.id}] Bridge __init__(): post-bcast. workers={self.workers}")
+        self.scheduler_address = self.comm.bcast(self.scheduler_address, root=0)
+        logger.debug(f"[{self.id}] Bridge __init__(): post-bcast. workers={self.workers},"
+                     f"scheduler_address={self.scheduler_address}")
 
         # Gather each bridge's partial metadata -> global view: each bridge declares only the arrays it sends; merge
         # into a single dict.
@@ -139,8 +153,9 @@ class Bridge(IBridge):
             # Send merged metadata (from all bridges) to the handshake actor
             metadata_for_handshake = self._handshake_metadata or self.arrays_metadata
             self.handshake.all_bridges_ready(
-                nb_bridge=self.comm.Get_size(), arrays_metadata=metadata_for_handshake, **kwargs
-            )
+                nb_bridge=self.comm.Get_size(), 
+                arrays_metadata=metadata_for_handshake, 
+                wait_for_go=kwargs.get("wait_for_go", False))
 
             # The go-event wait is unconditional on the wait_for_go path: ``WAIT_FOR_EXECUTE_CB_EVENT`` is set by
             # ``execute_callbacks()`` only. wait_for_go=False skips the wait and fetches branches lazily on first
@@ -316,7 +331,13 @@ class Bridge(IBridge):
         except Exception as e:
             logger.error(f"[{self.id}] Could not cleanly close bridge. exception={e}")
 
-    def send(self, array_name: str, chunk: np.ndarray, timestep: Union[int, np.ndarray], *args, **kwargs):
+
+    def send(self, 
+             array_name: str | List[str], 
+             chunk: np.ndarray | List[np.ndarray], 
+             timestep: Union[int, np.ndarray], 
+             arrays: dict[str,int] = None, 
+             *args, **kwargs):
         """
         Distribute a data chunk to a Dask workers.
 
@@ -349,6 +370,18 @@ class Bridge(IBridge):
         """
         logger.debug(f"[{self.id}] send() array_name={array_name}, data.shape={chunk.shape}, iteration={timestep}")
 
+        if isinstance(array_name, List):
+            assert isinstance(chunk, List) and len(array_name) == len(chunk)
+            multiple_sends = True
+
+            for i in range(len(array_name)):
+                self.safe_send(array_name[i], chunk[i], timestep, multiple_sends=True, *args, **kwargs)
+
+            self._await_worker()
+            return
+        else:
+            multiple_sends = False
+
         if array_name not in self.arrays_metadata:
             raise ValueError(f"array {array_name} is unknown.")
 
@@ -362,8 +395,6 @@ class Bridge(IBridge):
                 raise ValueError("timestep must be a scalar, a 0D array or a 1D array of size 1.")
         assert isinstance(timestep, int)
 
-        workers = self._select_workers(array_name, timestep, **kwargs)
-
         # Determine communicator from cached sub-comms (from comm.Split())
         sub_comm = self._array_comms.get(array_name)
 
@@ -374,14 +405,36 @@ class Bridge(IBridge):
 
         # Data plane: local reductions then ship ONLY the tiny partials when branches produced any (the full chunk
         # never enters worker memory), else the full-chunk scatter for non-reduction callbacks.
-        scatter_result, futures_entries = self._ship_chunk(array_name, chunk, workers)
+        branches = self._get_task_branches(array_name)
+        partials = self._execute_operations_on_chunk(chunk, branches)
+
+        if partials:
+            logger.debug(
+                f"[{self.id}] send() precompute-active: scattering {len(partials)} partials "
+                f"instead of full chunk shape={chunk.shape}"
+            )
+            workers = self._select_workers(array_name, partials, timestep, **kwargs)
+            scatter_result, futures_entries = self._scatter_partials(partials, branches, array_name, workers)
+
+        logger.debug(f"[{self.id}] send() precompute-inactive: scattering full chunk shape={chunk.shape}")
+        workers = self._select_workers(array_name, chunk, timestep, **kwargs)
+        scatter_result, futures_entries = self._scatter_full(chunk, workers=workers), []
+        
 
         # Control plane: rank 0 merges every bridge's slice and publishes the topic event.
         self._publish_metadata(array_name, scatter_result, futures_entries, chunk, timestep, sub_comm)
 
+        if multiple_sends:
+            return
+        self._await_worker()
+
         # TODO: what to do if error ?
 
-    def _select_workers(self, array_name: str, timestep: int, **kwargs) -> List[str]:
+    def _select_workers(self, 
+                        array_name: str, 
+                        chunk: np.ndarray,
+                        timestep: int, 
+                        **kwargs) -> List[str]:
         """Pick the ONE worker this bridge's chunk goes to: round-robin over the sorted worker list.
 
         ``send()``'s whole worker axis lives here, at its original position -- before the participation check -- so
@@ -411,6 +464,82 @@ class Bridge(IBridge):
             logger.debug(f"[{self.id}] send() post-bcast workers={workers}")
             workers = dict(self.workers)
 
+        if self.load_balance:
+            print("LOADBALANCE ACTIVATED ######",flush=True)
+            to_send = chunk.nbytes
+            safety_net = 6
+
+            size = self.comm.Get_size()
+            rank = self.id
+
+            def ensure_workers_avail(workers):
+                nonlocal safety_net
+
+                avail_workers = None
+
+                avail_workers_dict = dict()
+                extra_workers = []
+                # Requirement : <safety_net> times the number of bytes to send
+                required_nbytes = safety_net * to_send
+
+                print(f"[WorkerFilter-{rank}] Required nbytes for array {array_name} {required_nbytes}.",   flush=True)
+                #print(f"[WorkerFilter-{rank}] Size {size}.", flush=True)
+                print(f"[WorkerFilter-{rank}] Existing workers {workers}.", flush=True)
+
+                for addr, info in workers.items():
+                    #print(f"[WorkerFilter-{rank}] Worker {addr} has {int(info['memory_limit'] - info['metrics']['memory'])} available bytes", flush=True)
+
+                    avail_chunks = int(info['memory_limit'] - info['metrics']['memory']) // required_nbytes
+                    print(f"[WorkerFilter-{rank}] Worker {addr} has {avail_chunks} available chunks", flush=True)
+
+                    avail_workers_dict[addr] = size if (avail_chunks > size) else avail_chunks 
+                    if info["resources"].get("manual", 0):
+                        extra_workers.append(addr)
+
+                #print(f"[WorkerFilter-{rank}] Available workers {avail_workers_dict}.",   flush=True)
+
+                addr_queue = deque((addr, count) for addr, count in avail_workers_dict.items())
+                avail_worker_chunks = []
+
+                while addr_queue:
+                    addr, count = addr_queue.popleft()
+                    if count > 0:
+                        avail_worker_chunks.append(addr)    
+                    if count > 1:
+                        addr_queue.append((addr, count - 1))
+
+                if len(avail_worker_chunks) < size and extra_workers == []:
+                    print(f"[WorkerFilter-{rank}] Not enough space to send the data."
+                            f"Start new workers injection", flush=True)
+                    self._worker_inject()
+                    print(f"[WorkerFilter-{rank}] Injection finished", flush=True)
+
+                    updated_workers = None
+                    if rank == 0:
+                        updated_workers = self.client.scheduler_info(n_workers=-1)["workers"]
+                        print(f"[Worker_filter-{rank}] Updated workers {updated_workers.keys()}.", flush=True)
+                    updated_workers = self.comm.bcast(updated_workers, root=0)  
+                    return ensure_workers_avail(updated_workers)
+
+                print(f"[WorkerFilter-{rank}] Available worker chunks: {len(avail_worker_chunks)} "
+                        f"with {len(extra_workers)} extra workers", flush=True)
+
+                if len(avail_worker_chunks) < size:
+                    print(f"[WorkerFilter-{rank}] Error, retry with smaller treshold", flush=True)
+                    safety_net -= 1
+                    if safety_net == 0:
+                        print(f"[WorkerFilter-{rank}] No space, abort", flush=True)
+                        return []
+                    return ensure_workers_avail(workers)
+
+                res = avail_worker_chunks[(self.round_robin_incr + rank) % len(avail_worker_chunks)]
+                self.round_robin_incr += 1 
+
+                print(f"[bridge_send-{rank}] Sending {array_name} to worker: {res}.", flush=True)
+                return [res]
+
+            workers = ensure_workers_avail(workers)
+
         if kwargs.get("filter_workers", False):
             workers = kwargs["filter_workers"](workers)
             # check return type
@@ -421,7 +550,7 @@ class Bridge(IBridge):
             for w in workers:
                 if not isinstance(w, str):
                     raise TypeError(f"worker_filter must return a list of strings, got {type(w)}")
-        else:
+        elif not self.load_balance:
             workers = list(workers.keys())
 
         workers = sorted(workers)
@@ -431,30 +560,6 @@ class Bridge(IBridge):
 
         assert len(workers) == 1, "worker list should be of length 1."
         return workers
-
-    def _ship_chunk(self, array_name: str, chunk: np.ndarray, workers: List[str]) -> tuple:
-        """Run the data plane of ``send()``: local reductions, then partials, else the full chunk.
-
-        - ``:param array_name:`` Registered array the send is for. Its cached branch list (when any) is computed
-          locally on ``chunk``; every produced partial is shipped to the ONE target worker and nothing more.
-        - ``:param chunk:`` This bridge's own numpy chunk.
-        - ``:param workers:`` The single target worker (see ``_select_workers``).
-        - ``:return:`` ``(scatter_result, futures_entries)``: ``scatter_result`` is the normalized scatter result
-          ``{"future": List[str], "who_has", "nbytes"}``, and ``futures_entries`` holds the final topic-event
-          entries on the precompute path (empty on the full-chunk path, where ``_publish_metadata`` builds one
-          entry per bridge from the chunk itself).
-        """
-        branches = self._get_task_branches(array_name)
-        partials = self._execute_operations_on_chunk(chunk, branches)
-
-        if partials:
-            logger.debug(
-                f"[{self.id}] send() precompute-active: scattering {len(partials)} partials "
-                f"instead of full chunk shape={chunk.shape}"
-            )
-            return self._scatter_partials(partials, branches, array_name, workers)
-        logger.debug(f"[{self.id}] send() precompute-inactive: scattering full chunk shape={chunk.shape}")
-        return self._scatter_full(chunk, workers=workers), []
 
     def _publish_metadata(
         self,
@@ -551,6 +656,90 @@ class Bridge(IBridge):
         self.client.log_event(array_name, to_send)
 
         # TODO: what to do if error ?
+
+ 
+    def _worker_inject(self):
+        size = self.comm.Get_size()
+        rank = self.id
+
+        async def start_worker():
+            self.injected_worker = await Worker(
+                                self.scheduler_address,
+                                name=f"bridge_worker_{self.id}",
+                                local_directory="/tmp",
+                                memory_limit="0.5GiB",
+                                memory_target_fraction=False,
+                                memory_spill_fraction=False,
+                                resources={"manual":1}
+                                )
+
+
+        print(f"[Bridge-{rank}] Injection starting\n")
+        
+        self.loop = asyncio.new_event_loop()
+
+        #def thread_main():
+        #    asyncio.set_event_loop(self.loop)
+        #    self.loop.run_forever()
+
+        self.worker_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.worker_thread.start()
+
+        asyncio.run_coroutine_threadsafe(start_worker(), self.loop)
+
+        if rank == 0:
+
+            prior_nworkers = 0
+            workers = self.client.scheduler_info(n_workers=-1)["workers"]
+            for w in workers.values():
+                if "manual" not in w.get("resources", {}):
+                    prior_nworkers +=1
+            
+            print(f"[Bridge-{rank}] Waiting for {prior_nworkers+size} workers", flush=True)
+            self.client.wait_for_workers(n_workers=prior_nworkers+size)
+
+            #TODO: remove this sleep
+            time.sleep(0.5)
+            #self.client.register_plugin(WorkerRestartPlugin(), "WorkerRestartPlugin")
+            self.client.run_on_scheduler(Bridge._start_monitor)
+
+        self.comm.Barrier()
+        print(f"[Bridge-{rank}] Injection complete.", flush=True)
+
+
+    def _await_worker(self):
+        if self.injected_worker is None:
+            return
+        rank = self.id
+
+        #import concurrent.futures
+
+        async def await_worker_retirement():
+            print(f"[Bridge-{rank}] Injected worker waiting for retirement.", flush=True)
+            #future = asyncio.run_coroutine_threadsafe(self.injected_worker.finished(), self.loop)
+            #future.result()
+            await self.injected_worker.finished()
+            print(f"[Bridge-{rank}] Injected worker retirement complete.", flush=True)
+
+            self.injected_worker = None
+        
+        future = asyncio.run_coroutine_threadsafe(await_worker_retirement(), self.loop)
+        future.result()
+
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        #while self.loop.is_running():
+        #    print("Loop is runnning")
+        #    time.sleep(0.1)
+        self.worker_thread.join()
+        self.loop.call_soon_threadsafe(self.loop.close)
+        self.loop = None
+        self.worker_thread = None
+
+        self.comm.Barrier()
+
+        if rank == 0:
+            self.client.run_on_scheduler(Bridge._stop_monitor)
+
 
     def get(self, key: str, timestep: Optional[int] = None, default: Any = None) -> Optional[Union[Deque, Any]]:
         """
@@ -910,6 +1099,104 @@ class Bridge(IBridge):
         return names, who_has, nbytes
 
 
+    @staticmethod
+    def _init_monitor(dask_scheduler):
+
+        print(f"[LBCallback] Initialising load balance callback", flush=True)
+
+        lock = asyncio.Lock()
+
+        async def monitor():
+            if lock.locked():
+                return 
+
+            async with lock:
+                injected_workers = [addr for addr, info in dask_scheduler.workers.items() 
+                                    if info.resources.get("manual")]
+#                await dask_scheduler.retire_workers(injected_workers,
+#                                                    close_workers=False,
+#                                                    remove=False)
+
+                staying_workers = list(dask_scheduler.workers.keys() - set(injected_workers))
+
+                injected_mem_managed = 0
+                base_mem_available = 0
+                
+#                already_removed = []
+
+
+                for addr, info in dask_scheduler.workers.items():
+#                    print(f"ADDR : {addr}\nINFO : {info}", flush=True)
+                    mem_used = info.metrics["memory"]
+                    mem_managed = info.nbytes
+                    mem_limit = info.memory_limit
+
+                    if addr in injected_workers:
+#                        if info.status == "closing_gracefully":
+#                            await dask_scheduler.remove_worker(
+#                                address=addr,
+#                                stimulus_id="manual-cleanup",
+#                                close=True
+#                            )
+#                            already_removed.append(addr)
+#                            continue
+                            
+#                        print(f"[LBPCallback] Worker {addr}: used {mem_managed} out of {mem_limit}.", flush=True)
+                        injected_mem_managed += mem_managed
+#                        print(
+#                            f"{addr} managed={info.nbytes/2**20:.1f} MiB "
+#                            f"keys={len(info.has_what)}",
+#                            flush=True,
+#                        )
+#
+#                        for ts in list(info.has_what)[:10]:
+
+                    else:
+                        base_mem_available += (mem_limit - mem_used)
+                
+#                injected_workers = [w for w in injected_workers if w not in already_removed]
+                
+                if 3*injected_mem_managed < base_mem_available:
+                    print(f"[LBCallback] Stopping load balance callback", flush=True)
+                    dask_scheduler.periodic_callbacks["monitor"].stop()
+
+                    print(f"[LBPCallback] Trigger rejection", flush=True)
+                    await dask_scheduler.retire_workers(injected_workers,
+                                                        close_workers=True,
+                                                        remove=True)
+
+        pc = PeriodicCallback(monitor, 5000) # every 5 seconds
+        dask_scheduler.periodic_callbacks["monitor"] = pc
+
+
+    @staticmethod
+    def _start_monitor(dask_scheduler):
+        print(f"[LBCallback] Start monitor callback", flush=True)
+        pc = dask_scheduler.periodic_callbacks['monitor']
+        if not pc._running: 
+            pc.start()
+
+
+    @staticmethod
+    async def _stop_monitor(dask_scheduler):
+        print(f"[LBCallback] Stop monitor", flush=True)
+        pc = dask_scheduler.periodic_callbacks['monitor']
+        if pc is not None and pc._running: 
+            pc.stop()
+
+        #print(f"[LBPCallback] Trigger rejection", flush=True)
+        injected_workers = [addr for addr, info in dask_scheduler.workers.items() if info.resources.get("manual")]
+        #print(f"[LBPCallback] Workers to reject: {injected_workers}", flush=True)
+        #await dask_scheduler.remove_workers(injected_workers, close=True) 
+        #await dask_scheduler.retire_workers(injected_workers, close_workers=True) 
+        for addr in injected_workers:
+            if addr in dask_scheduler.workers:
+                print(f"[LBCallback] Attempting to remove worker {addr}.", flush=True)
+                await dask_scheduler.remove_worker(addr, stimulus_id="end_program", close=True)
+
+        print(f"[LBCallback] Rejection complete.", flush=True)
+
+
 def _release_local_keys(local_worker_map: Mapping[str, Any], written: List[tuple], bridge_id: Any = None) -> None:
     """Drop ``written`` ``(addr, key)`` entries from their in-process worker stores.
 
@@ -938,3 +1225,4 @@ def _release_local_keys(local_worker_map: Mapping[str, Any], written: List[tuple
                 f"{addr}: the worker may hold untracked data",
                 exc_info=True,
             )
+
