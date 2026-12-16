@@ -415,10 +415,10 @@ class Bridge(IBridge):
             )
             workers = self._select_workers(array_name, partials, timestep, **kwargs)
             scatter_result, futures_entries = self._scatter_partials(partials, branches, array_name, workers)
-
-        logger.debug(f"[{self.id}] send() precompute-inactive: scattering full chunk shape={chunk.shape}")
-        workers = self._select_workers(array_name, chunk, timestep, **kwargs)
-        scatter_result, futures_entries = self._scatter_full(chunk, workers=workers), []
+        else:
+            logger.debug(f"[{self.id}] send() precompute-inactive: scattering full chunk shape={chunk.shape}")
+            workers = self._select_workers(array_name, chunk, timestep, **kwargs)
+            scatter_result, futures_entries = self._scatter_full(chunk, workers=workers), []
         
 
         # Control plane: rank 0 merges every bridge's slice and publishes the topic event.
