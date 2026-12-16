@@ -465,7 +465,6 @@ class Bridge(IBridge):
             workers = dict(self.workers)
 
         if self.load_balance:
-            print("LOADBALANCE ACTIVATED ######",flush=True)
             to_send = chunk.nbytes
             safety_net = 6
 
@@ -482,21 +481,22 @@ class Bridge(IBridge):
                 # Requirement : <safety_net> times the number of bytes to send
                 required_nbytes = safety_net * to_send
 
-                print(f"[WorkerFilter-{rank}] Required nbytes for array {array_name} {required_nbytes}.",   flush=True)
-                #print(f"[WorkerFilter-{rank}] Size {size}.", flush=True)
-                print(f"[WorkerFilter-{rank}] Existing workers {workers}.", flush=True)
+                logger.info(f"[WorkerFilter-{rank}] Required nbytes for array {array_name} {required_nbytes}.")
+                #logger.info(f"[WorkerFilter-{rank}] Size {size}.")
+                logger.info(f"[WorkerFilter-{rank}] Existing workers {workers}.")
 
                 for addr, info in workers.items():
-                    #print(f"[WorkerFilter-{rank}] Worker {addr} has {int(info['memory_limit'] - info['metrics']['memory'])} available bytes", flush=True)
+                    if info.get("status") == "running":
+                        #logger.info(f"[WorkerFilter-{rank}] Worker {addr} has {int(info['memory_limit']-info['metrics']['memory'])} available bytes")
 
-                    avail_chunks = int(info['memory_limit'] - info['metrics']['memory']) // required_nbytes
-                    print(f"[WorkerFilter-{rank}] Worker {addr} has {avail_chunks} available chunks", flush=True)
+                        avail_chunks = int(info['memory_limit'] - info['metrics']['memory']) // required_nbytes
+                        logger.info(f"[WorkerFilter-{rank}] Worker {addr} has {avail_chunks} available chunks")
 
-                    avail_workers_dict[addr] = size if (avail_chunks > size) else avail_chunks 
+                        avail_workers_dict[addr] = size if (avail_chunks > size) else avail_chunks 
                     if info["resources"].get("manual", 0):
                         extra_workers.append(addr)
 
-                #print(f"[WorkerFilter-{rank}] Available workers {avail_workers_dict}.",   flush=True)
+                #logger.info(f"[WorkerFilter-{rank}] Available workers {avail_workers_dict}.",   flush=True)
 
                 addr_queue = deque((addr, count) for addr, count in avail_workers_dict.items())
                 avail_worker_chunks = []
@@ -509,33 +509,33 @@ class Bridge(IBridge):
                         addr_queue.append((addr, count - 1))
 
                 if len(avail_worker_chunks) < size and extra_workers == []:
-                    print(f"[WorkerFilter-{rank}] Not enough space to send the data."
-                            f"Start new workers injection", flush=True)
+                    logger.info(f"[WorkerFilter-{rank}] Not enough space to send the data."
+                            f"Start new workers injection")
                     self._worker_inject()
-                    print(f"[WorkerFilter-{rank}] Injection finished", flush=True)
+                    logger.info(f"[WorkerFilter-{rank}] Injection finished")
 
                     updated_workers = None
                     if rank == 0:
                         updated_workers = self.client.scheduler_info(n_workers=-1)["workers"]
-                        print(f"[Worker_filter-{rank}] Updated workers {updated_workers.keys()}.", flush=True)
+                        logger.info(f"[Worker_filter-{rank}] Updated workers {updated_workers.keys()}.")
                     updated_workers = self.comm.bcast(updated_workers, root=0)  
                     return ensure_workers_avail(updated_workers)
 
-                print(f"[WorkerFilter-{rank}] Available worker chunks: {len(avail_worker_chunks)} "
-                        f"with {len(extra_workers)} extra workers", flush=True)
+                logger.info(f"[WorkerFilter-{rank}] Available worker chunks: {len(avail_worker_chunks)} "
+                        f"with {len(extra_workers)} extra workers")
 
                 if len(avail_worker_chunks) < size:
-                    print(f"[WorkerFilter-{rank}] Error, retry with smaller treshold", flush=True)
+                    logger.info(f"[WorkerFilter-{rank}] Error, retry with smaller treshold")
                     safety_net -= 1
                     if safety_net == 0:
-                        print(f"[WorkerFilter-{rank}] No space, abort", flush=True)
+                        logger.info(f"[WorkerFilter-{rank}] No space, abort")
                         return []
                     return ensure_workers_avail(workers)
 
                 res = avail_worker_chunks[(self.round_robin_incr + rank) % len(avail_worker_chunks)]
                 self.round_robin_incr += 1 
 
-                print(f"[bridge_send-{rank}] Sending {array_name} to worker: {res}.", flush=True)
+                logger.info(f"[bridge_send-{rank}] Sending {array_name} to worker: {res}.")
                 return [res]
 
             workers = ensure_workers_avail(workers)
