@@ -1101,10 +1101,12 @@ class Bridge(IBridge):
 
     @staticmethod
     def _init_monitor(dask_scheduler):
+        import dask
 
         print(f"[LBCallback] Initialising load balance callback", flush=True)
 
         lock = asyncio.Lock()
+        pause_threshold = dask.config.get("distributed.worker.memory.pause")
 
         async def monitor():
             if lock.locked():
@@ -1126,10 +1128,10 @@ class Bridge(IBridge):
 
 
                 for addr, info in dask_scheduler.workers.items():
-#                    print(f"ADDR : {addr}\nINFO : {info}", flush=True)
+                    #print(f"ADDR : {addr}\nINFO metrics: {info.metrics}", flush=True)
                     mem_used = info.metrics["memory"]
                     mem_managed = info.nbytes
-                    mem_limit = info.memory_limit
+                    mem_limit = info.memory_limit * pause_threshold
 
                     if addr in injected_workers:
 #                        if info.status == "closing_gracefully":
@@ -1152,10 +1154,11 @@ class Bridge(IBridge):
 #                        for ts in list(info.has_what)[:10]:
 
                     else:
-                        base_mem_available += (mem_limit - mem_used)
+                        base_mem_available += max(mem_limit - mem_used, 0)
                 
 #                injected_workers = [w for w in injected_workers if w not in already_removed]
                 
+                # Retire the injected workers only if the risk that it would pause or kill the base workers is low
                 if 3*injected_mem_managed < base_mem_available:
                     print(f"[LBCallback] Stopping load balance callback", flush=True)
                     dask_scheduler.periodic_callbacks["monitor"].stop()
