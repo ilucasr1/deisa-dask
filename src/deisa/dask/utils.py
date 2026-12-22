@@ -30,6 +30,7 @@ import asyncio
 import logging
 import os
 import threading
+from typing import Any, List, Optional
 
 from deisa.core import DeisaArray, ICommunicator
 from distributed import Client, Lock, Variable
@@ -65,6 +66,18 @@ def get_mpi_comm_world(cart_coord_dims: int = 1) -> ICommunicator:
     mpi_comm = MPI.COMM_WORLD
     dims = MPI.Compute_dims(mpi_comm.Get_size(), dims=cart_coord_dims)
     return mpi_comm.Create_cart(dims)
+
+
+def get_mpi_cart_coords(*comms: Any) -> Optional[List[int]]:
+    """The rank's Cartesian coords from the first comm that carries mpi4py's ``Cartcomm`` methods, else ``None``.
+
+    Those methods exist only on the ``Cartcomm`` subclass -- and ``MPI_Comm_split`` drops the topology, so the array's
+    own sub-communicator and the parent are both tried.
+    """
+    for comm in comms:
+        if comm is not None and getattr(comm, "Get_cart_rank", None) is not None:
+            return [int(c) for c in comm.Get_coords(comm.Get_rank())]
+    return None
 
 
 def get_connection_info(dask_scheduler_address: str | Client, *args, **kwargs) -> Client:
@@ -242,7 +255,7 @@ def make_precomputed_view(
       the callback was written against, not the reduced delivered shape.
     - ``:param pca_summary:`` The merged in-situ PCA delivery (:class:`~deisa.dask.branch.DeliveredPCA`, or a bare
       ``Delayed`` / ``PCASummary``), or ``None`` for a reduction-only callback. Stored as ``_deisa_pca_summary`` because
-      that is the attribute :meth:`~deisa.dask.mergeable_pca.MergeablePCA.fit` looks for.
+      that is the attribute :meth:`~deisa.analysis.MergeablePCA.fit` looks for.
     - ``:param registered_shape:`` ``shape`` of the REGISTERED array, or ``None`` when it is unknown. Stored as
       ``_deisa_registered_shape`` because the PCA carrier's own shape is a one-element placeholder, so the estimator
       needs the REGISTERED shape to know the real feature dimension ``d``; it is None only when no registered metadata
